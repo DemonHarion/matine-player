@@ -3,36 +3,160 @@
 <head>
 <meta charset="utf-8">
 <meta name="referrer" content="strict-origin-when-cross-origin">
-<title>MT|boot|0|0</title>
+<title>MT3|boot|0|0</title>
 <style>
 	html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-	#player, iframe { position: fixed; inset: 0; width: 100vw; height: 100vh; border: 0; }
+	#player, iframe, video { position: fixed; inset: 0; width: 100vw; height: 100vh; border: 0; }
+	video { object-fit: contain; background: #000; }
 </style>
 </head>
 <body>
 <div id="player"></div>
 <script>
 /*
-	Matine YouTube oynatıcısı.
-	Oyun bu sayfayı bir web yüzeyinde açar ve şu şekilde konuşur:
-	  Adres:  player.html?v=<video id>&t=<başlangıç sn>&vol=<0..100>
-	  Komut:  #s=<sıra no>&t=<sn>&vol=<0..100>   (s değişince t'ye atlar; vol her zaman uygulanır)
-	  Durum:  sayfa başlığı  MT|<durum>|<konum sn>|<süre sn>
-	          durum: boot, ready, -1 başlamadı, 0 bitti, 1 oynuyor, 2 duraklatıldı, 3 yükleniyor, 5 hazır, err<kod>
+	Matine oynatıcısı (sürüm 3).
+	Oyun bu sayfayı bir web yüzeyinde açar ve şöyle konuşur:
+	  Adres:  player.html?v=<YouTube kimliği>&t=<başlangıç sn>&vol=<0..100>
+	          player.html?src=<video dosyasının adresi (mp4, webm)>&t=<başlangıç sn>&vol=<0..100>
+	  Komut:  #s=<sıra no>&t=<sn>&vol=<0..100>&p=<0|1>&cc=<dil kodu ya da boş>
+	          s değişince t'ye atlar ve (p=0 ise) oynatır.
+	          p=1: film duraklatılır (YouTube reklamları duraklatılmaz). p=0: film oynar.
+	          cc: YouTube altyazısı (örn. tr). Boşsa altyazı kapalı. Dosyalarda kullanılmaz.
+	          vol, p ve cc her komutta uygulanır.
+	  Durum:  sayfa başlığı  MT3|<durum>|<konum sn>|<süre sn>
+	          durum: boot, ready, -1 başlamadı/reklam, 0 bitti, 1 oynuyor, 2 duraklatıldı, 3 yükleniyor, 5 hazır, err<kod>
+	          Dosyalarda hata kodu tarayıcınınkidir: 1 iptal, 2 ağ, 3 çözülemedi, 4 desteklenmiyor.
 */
 const q = new URLSearchParams(location.search);
 const videoId = (q.get('v') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 11);
+const fileUrl = q.get('src') || '';
 const startAt = Math.max(0, parseFloat(q.get('t')) || 0);
 let volume = clampVol(q.get('vol'));
 let lastSeq = null;
+let wantPaused = false;
+let ccLang = '';
+let ccApplied = null;
 let state = 'boot';
-let player = null;
+let player = null;   // YouTube
+let video = null;    // dosya
 
 function clampVol(v) { v = parseFloat(v); return isNaN(v) ? 80 : Math.max(0, Math.min(100, v)); }
 
 function readHash() {
 	const h = new URLSearchParams(location.hash.slice(1));
-	return { s: h.get('s'), t: parseFloat(h.get('t')), vol: h.get('vol') };
+	return { s: h.get('s'), t: parseFloat(h.get('t')), vol: h.get('vol'), p: h.get('p'), cc: h.get('cc') };
+}
+
+function report() {
+	let t = 0, d = 0;
+	if (video) {
+		t = video.currentTime || 0;
+		d = isFinite(video.duration) ? video.duration : 0;
+		if (!state.startsWith('err')) state = fileState();
+	} else if (player && player.getCurrentTime) {
+		t = player.getCurrentTime() || 0;
+		d = player.getDuration() || 0;
+	}
+	document.title = 'MT3|' + state + '|' + t.toFixed(2) + '|' + d.toFixed(1);
+}
+
+window.addEventListener('hashchange', function () { if (video) applyFileHash(); else applyHash(); });
+setInterval(report, 250);
+setInterval(function () { if (video) applyFilePause(); else applyPause(); }, 1000);
+
+// ---------------------------------------------------------------------------------------
+// Video dosyası: tarayıcının kendi oynatıcısı. Sarmada dosyanın o kısmını aralık isteğiyle
+// doğrudan ister; filmin neresine olursa olsun hemen atlar.
+// ---------------------------------------------------------------------------------------
+
+let unlocked = false;   // tarayıcı, kullanıcı tıklamadan sesli oynatmaya izin vermez
+
+function fileState() {
+	if (video.readyState < 1) return 'boot';
+	if (video.ended) return '0';
+	if (video.seeking || video.readyState < 3 && !video.paused) return '3';
+	if (video.paused) return video.readyState >= 2 ? '2' : '3';
+	return '1';
+}
+
+function applyFileVolume() {
+	video.volume = volume / 100;
+	video.muted = !unlocked || volume <= 0;
+}
+
+function applyFilePause() {
+	if (!video || video.readyState < 1) return;
+	if (wantPaused && !video.paused) video.pause();
+	else if (!wantPaused && video.paused && !video.ended) video.play().catch(function () { });
+}
+
+function applyFileHash() {
+	const h = readHash();
+	if (h.vol !== null) volume = clampVol(h.vol);
+	if (h.p !== null) wantPaused = h.p === '1';
+	applyFileVolume();
+	if (h.s !== null && h.s !== lastSeq) {
+		lastSeq = h.s;
+		if (!isNaN(h.t) && video.readyState >= 1) video.currentTime = Math.max(0, h.t);
+	}
+	applyFilePause();
+}
+
+function startFile() {
+	video = document.createElement('video');
+	video.setAttribute('playsinline', '');
+	// Bazı dosya sunucuları başka sitelerden gelen istekleri reddeder; kaynak sayfayı bildirme
+	video.setAttribute('referrerpolicy', 'no-referrer');
+	video.preload = 'auto';
+	video.muted = true;
+	video.src = fileUrl;
+	document.body.replaceChild(video, document.getElementById('player'));
+
+	const h = readHash();
+	lastSeq = h.s;
+	wantPaused = h.p === '1';
+	if (h.vol !== null) volume = clampVol(h.vol);
+	applyFileVolume();
+
+	video.addEventListener('loadedmetadata', function () {
+		if (startAt > 0) video.currentTime = startAt;
+		applyFilePause();
+	});
+	video.addEventListener('error', function () {
+		state = 'err' + (video.error ? video.error.code : 0);
+	});
+
+	// Oyun sayfa açılınca bir kez tıklar: ses açılır (duraklatma durumu değişmez)
+	document.addEventListener('mousedown', function () {
+		unlocked = true;
+		applyFileVolume();
+		applyFilePause();
+	}, true);
+}
+
+// ---------------------------------------------------------------------------------------
+// YouTube
+// ---------------------------------------------------------------------------------------
+
+function applyCaptions() {
+	if (!player || !player.loadModule || ccApplied === ccLang) return;
+	try {
+		if (ccLang) {
+			player.loadModule('captions');
+			player.setOption('captions', 'track', { languageCode: ccLang });
+		} else {
+			player.unloadModule('captions');
+		}
+		ccApplied = ccLang;
+	} catch (e) { }
+}
+
+// Film kısmını istenen duruma getir. Reklam sırasında (-1) dokunma.
+function applyPause() {
+	if (!player || !player.getPlayerState) return;
+	const st = player.getPlayerState();
+	if (wantPaused && st === 1) player.pauseVideo();
+	else if (!wantPaused && st === 2) player.playVideo();
 }
 
 function applyHash() {
@@ -43,20 +167,18 @@ function applyHash() {
 		player.setVolume(volume);
 		if (volume > 0) player.unMute(); else player.mute();
 	}
+	if (h.p !== null) wantPaused = h.p === '1';
+	if (h.cc !== null) ccLang = (h.cc || '').replace(/[^A-Za-z-]/g, '').slice(0, 8);
 	if (h.s !== null && h.s !== lastSeq) {
 		lastSeq = h.s;
 		if (!isNaN(h.t)) player.seekTo(Math.max(0, h.t), true);
-		player.playVideo();
+		// Film duraklatılmak isteniyorsa yalnızca film kısmını bekletiriz; reklam ya da
+		// henüz başlamamış oynatıcı (takıldıysa) yine de oynatılır.
+		const st = player.getPlayerState();
+		if (!wantPaused || (st !== 1 && st !== 2)) player.playVideo();
 	}
-}
-
-function report() {
-	let t = 0, d = 0;
-	if (player && player.getCurrentTime) {
-		t = player.getCurrentTime() || 0;
-		d = player.getDuration() || 0;
-	}
-	document.title = 'MT|' + state + '|' + t.toFixed(2) + '|' + d.toFixed(1);
+	applyPause();
+	applyCaptions();
 }
 
 window.onYouTubeIframeAPIReady = function () {
@@ -64,30 +186,39 @@ window.onYouTubeIframeAPIReady = function () {
 	player = new YT.Player('player', {
 		videoId: videoId,
 		playerVars: {
-			autoplay: 1, controls: 0, disablekb: 1, fs: 0, rel: 0, iv_load_policy: 3,
+			autoplay: 1, controls: 0, disablekb: 1, fs: 0, rel: 0, iv_load_policy: 3, cc_load_policy: 0,
 			modestbranding: 1, playsinline: 1, start: Math.floor(startAt), origin: location.origin
 		},
 		events: {
 			onReady: function () {
 				state = 'ready';
-				lastSeq = readHash().s;
+				const h = readHash();
+				lastSeq = h.s;
+				wantPaused = h.p === '1';
+				ccLang = (h.cc || '').replace(/[^A-Za-z-]/g, '').slice(0, 8);
 				player.setVolume(volume);
 				if (volume > 0) player.unMute(); else player.mute();
 				if (startAt % 1 > 0.05) player.seekTo(startAt, true);
 				player.playVideo();
 			},
-			onStateChange: function (e) { state = String(e.data); },
+			onStateChange: function (e) {
+				state = String(e.data);
+				// Reklamdan sonra film kendiliğinden başlarsa ve beklememiz isteniyorsa duraklat
+				if (e.data === 1) { applyPause(); applyCaptions(); }
+			},
+			onApiChange: function () { ccApplied = null; applyCaptions(); },
 			onError: function (e) { state = 'err' + e.data; }
 		}
 	});
 };
 
-window.addEventListener('hashchange', applyHash);
-setInterval(report, 250);
-
-const tag = document.createElement('script');
-tag.src = 'https://www.youtube.com/iframe_api';
-document.head.appendChild(tag);
+if (fileUrl) {
+	startFile();
+} else {
+	const tag = document.createElement('script');
+	tag.src = 'https://www.youtube.com/iframe_api';
+	document.head.appendChild(tag);
+}
 </script>
 </body>
 </html>
