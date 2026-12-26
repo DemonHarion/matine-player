@@ -14,7 +14,7 @@
 <div id="player"></div>
 <script>
 /*
-	Matine oynatıcısı (sürüm 3).
+	Matine oynatıcısı (sürüm 4).
 	Oyun bu sayfayı bir web yüzeyinde açar ve şöyle konuşur:
 	  Adres:  player.html?v=<YouTube kimliği>&t=<başlangıç sn>&vol=<0..100>
 	          player.html?src=<video dosyasının adresi (mp4, webm)>&t=<başlangıç sn>&vol=<0..100>
@@ -23,9 +23,12 @@
 	          p=1: film duraklatılır (YouTube reklamları duraklatılmaz). p=0: film oynar.
 	          cc: YouTube altyazısı (örn. tr). Boşsa altyazı kapalı. Dosyalarda kullanılmaz.
 	          vol, p ve cc her komutta uygulanır.
-	  Durum:  sayfa başlığı  MT3|<durum>|<konum sn>|<süre sn>
-	          durum: boot, ready, -1 başlamadı/reklam, 0 bitti, 1 oynuyor, 2 duraklatıldı, 3 yükleniyor, 5 hazır, err<kod>
+	  Durum:  sayfa başlığı  MT3|<durum>|<konum sn>|<süre sn>|<reklam>
+	          durum: boot, ready, -1 başlamadı/açılış reklamı, 0 bitti, 1 oynuyor, 2 duraklatıldı, 3 yükleniyor, 5 hazır, err<kod>
 	          Dosyalarda hata kodu tarayıcınınkidir: 1 iptal, 2 ağ, 3 çözülemedi, 4 desteklenmiyor.
+	          reklam: 1 reklam oynuyor, 0 film, boş bilinmiyor. Film ortası reklamda durum 1, konum reklamın konumudur.
+	          Başlık MT3 ile başlamaya devam eder ki oyunun eski sürümü de bu sayfayı okuyabilsin;
+	          yeni oyun 4. sürümü reklam alanından tanır.
 */
 const q = new URLSearchParams(location.search);
 const videoId = (q.get('v') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 11);
@@ -34,6 +37,7 @@ const startAt = Math.max(0, parseFloat(q.get('t')) || 0);
 let volume = clampVol(q.get('vol'));
 let lastSeq = null;
 let wantPaused = false;
+let pausedByUs = false;
 let ccLang = '';
 let ccApplied = null;
 let state = 'boot';
@@ -57,7 +61,7 @@ function report() {
 		t = player.getCurrentTime() || 0;
 		d = player.getDuration() || 0;
 	}
-	document.title = 'MT3|' + state + '|' + t.toFixed(2) + '|' + d.toFixed(1);
+	document.title = 'MT3|' + state + '|' + t.toFixed(2) + '|' + d.toFixed(1) + '|' + (video ? '0' : adFlag());
 }
 
 window.addEventListener('hashchange', function () { if (video) applyFileHash(); else applyHash(); });
@@ -138,6 +142,40 @@ function startFile() {
 // YouTube
 // ---------------------------------------------------------------------------------------
 
+// Reklam mı film mi: YouTube'un API'si bunu söylemez. Film ortası reklamda durum "oynuyor" (1) kalır,
+// yalnızca konum reklamınkine döner. Oynatıcının sayfaya yolladığı ilerleme mesajlarında ise reklam
+// sırasında sarma kapalıdır ve süre filmin değil reklamın süresidir. Bu mesaj belgelenmemiştir;
+// gelmezse bayrak boş kalır ve oyun reklamı konumdaki sıçramadan anlamaya çalışır.
+let adSignal = '';
+let adSignalAt = 0;
+
+function adFlag() {
+	if (state === '1' && Date.now() - adSignalAt > 3000) return '';
+	return adSignal;
+}
+
+window.addEventListener('message', function (e) {
+	if (!player || !player.getIframe || !player.getDuration) return;
+	const frame = player.getIframe();
+	if (!frame || e.source !== frame.contentWindow) return;
+
+	let progress = null;
+	try {
+		const message = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+		progress = message && message.info && message.info.progressState;
+	} catch (x) { return; }
+	if (!progress || typeof progress.allowSeeking !== 'boolean') return;
+
+	const wasAd = adSignal === '1';
+	const isAd = !progress.allowSeeking && progress.duration > 0
+		&& Math.abs(progress.duration - (player.getDuration() || 0)) > 1;
+	adSignal = isAd ? '1' : '0';
+	adSignalAt = Date.now();
+
+	// Reklam bitti: salon bekliyorsa film ilerlemeden duraklat
+	if (wasAd && !isAd) applyPause();
+});
+
 function applyCaptions() {
 	if (!player || !player.loadModule || ccApplied === ccLang) return;
 	try {
@@ -151,12 +189,23 @@ function applyCaptions() {
 	} catch (e) { }
 }
 
-// Film kısmını istenen duruma getir. Reklam sırasında (-1) dokunma.
+// Film kısmını istenen duruma getir. Açılış reklamına (-1) dokunma; film ortası reklamı hiç bekletme,
+// yoksa salon reklamın bitmesini, reklam da salonu bekler.
 function applyPause() {
 	if (!player || !player.getPlayerState) return;
 	const st = player.getPlayerState();
-	if (wantPaused && st === 1) player.pauseVideo();
-	else if (!wantPaused && st === 2) player.playVideo();
+	if (adSignal === '1') {
+		if (st === 2) player.playVideo();
+		return;
+	}
+	if (wantPaused) {
+		if (st === 1) { player.pauseVideo(); pausedByUs = true; }
+		return;
+	}
+	// Yüklenirken (ör. reklamdan filme dönerken) duraklatılan oynatıcı 2 yerine 3 bildirmeye devam
+	// edebilir; biz duraklattıysak gerçekten oynayana kadar "oynat" de.
+	if (st === 1) pausedByUs = false;
+	else if (st === 2 || st === 3 && pausedByUs) player.playVideo();
 }
 
 function applyHash() {
@@ -184,6 +233,8 @@ function applyHash() {
 window.onYouTubeIframeAPIReady = function () {
 	if (!videoId) { state = 'err0'; return; }
 	player = new YT.Player('player', {
+		// YouTube'un gizliliği artırılmış modu: izleme kişiselleştirmede kullanılmaz, reklamlar kişisel değildir
+		host: 'https://www.youtube-nocookie.com',
 		videoId: videoId,
 		playerVars: {
 			autoplay: 1, controls: 0, disablekb: 1, fs: 0, rel: 0, iv_load_policy: 3, cc_load_policy: 0,
