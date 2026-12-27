@@ -14,25 +14,32 @@
 <div id="player"></div>
 <script>
 /*
-	Matine oynatıcısı (sürüm 4).
+	Matine oynatıcısı (sürüm 5).
 	Oyun bu sayfayı bir web yüzeyinde açar ve şöyle konuşur:
 	  Adres:  player.html?v=<YouTube kimliği>&t=<başlangıç sn>&vol=<0..100>
 	          player.html?src=<video dosyasının adresi (mp4, webm)>&t=<başlangıç sn>&vol=<0..100>
+	          player.html?tw=<Twitch kanalı>&vol=<0..100>
+	          player.html?kick=<Kick kanalı>&vol=<0..100>
+	          (Twitch ve Kick yayınlarında komuttan yalnızca s, yani yeniden "oynat", ve vol kullanılır.)
 	  Komut:  #s=<sıra no>&t=<sn>&vol=<0..100>&p=<0|1>&cc=<dil kodu ya da boş>
 	          s değişince t'ye atlar ve (p=0 ise) oynatır.
 	          p=1: film duraklatılır (YouTube reklamları duraklatılmaz). p=0: film oynar.
 	          cc: YouTube altyazısı (örn. tr). Boşsa altyazı kapalı. Dosyalarda kullanılmaz.
 	          vol, p ve cc her komutta uygulanır.
-	  Durum:  sayfa başlığı  MT3|<durum>|<konum sn>|<süre sn>|<reklam>
+	  Durum:  sayfa başlığı  MT3|<durum>|<konum sn>|<süre sn>|<reklam>|<sayfa sürümü>
 	          durum: boot, ready, -1 başlamadı/açılış reklamı, 0 bitti, 1 oynuyor, 2 duraklatıldı, 3 yükleniyor, 5 hazır, err<kod>
 	          Dosyalarda hata kodu tarayıcınınkidir: 1 iptal, 2 ağ, 3 çözülemedi, 4 desteklenmiyor.
 	          reklam: 1 reklam oynuyor, 0 film, boş bilinmiyor. Film ortası reklamda durum 1, konum reklamın konumudur.
 	          Başlık MT3 ile başlamaya devam eder ki oyunun eski sürümü de bu sayfayı okuyabilsin;
-	          yeni oyun 4. sürümü reklam alanından tanır.
+	          4. sürüm reklam alanından, sonrakiler sondaki sürüm numarasından tanınır.
 */
 const q = new URLSearchParams(location.search);
 const videoId = (q.get('v') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 11);
 const fileUrl = q.get('src') || '';
+const twitchName = cleanChannel(q.get('tw'));
+const kickName = cleanChannel(q.get('kick'));
+const isChannel = !!(twitchName || kickName);
+const PAGE_VERSION = 5;
 const startAt = Math.max(0, parseFloat(q.get('t')) || 0);
 let volume = clampVol(q.get('vol'));
 let lastSeq = null;
@@ -46,6 +53,8 @@ let video = null;    // dosya
 
 function clampVol(v) { v = parseFloat(v); return isNaN(v) ? 80 : Math.max(0, Math.min(100, v)); }
 
+function cleanChannel(c) { return (c || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40); }
+
 function readHash() {
 	const h = new URLSearchParams(location.hash.slice(1));
 	return { s: h.get('s'), t: parseFloat(h.get('t')), vol: h.get('vol'), p: h.get('p'), cc: h.get('cc') };
@@ -57,16 +66,18 @@ function report() {
 		t = video.currentTime || 0;
 		d = isFinite(video.duration) ? video.duration : 0;
 		if (!state.startsWith('err')) state = fileState();
+	} else if (isChannel) {
+		t = playingSince ? (Date.now() - playingSince) / 1000 : 0;
 	} else if (player && player.getCurrentTime) {
 		t = player.getCurrentTime() || 0;
 		d = player.getDuration() || 0;
 	}
-	document.title = 'MT3|' + state + '|' + t.toFixed(2) + '|' + d.toFixed(1) + '|' + (video ? '0' : adFlag());
+	document.title = 'MT3|' + state + '|' + t.toFixed(2) + '|' + d.toFixed(1) + '|' + (video || isChannel ? '0' : adFlag()) + '|' + PAGE_VERSION;
 }
 
-window.addEventListener('hashchange', function () { if (video) applyFileHash(); else applyHash(); });
+window.addEventListener('hashchange', function () { if (video) applyFileHash(); else if (isChannel) applyChannelHash(); else applyHash(); });
 setInterval(report, 250);
-setInterval(function () { if (video) applyFilePause(); else applyPause(); }, 1000);
+setInterval(function () { if (video) applyFilePause(); else if (isChannel) keepChannel(); else applyPause(); }, 1000);
 
 // ---------------------------------------------------------------------------------------
 // Video dosyası: tarayıcının kendi oynatıcısı. Sarmada dosyanın o kısmını aralık isteğiyle
@@ -139,6 +150,103 @@ function startFile() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Twitch ve Kick canlı yayınları: sitelerin kendi gömme oynatıcıları. Oyunun tek tıklamasını bu sayfa
+// alır, oynatıcı ondan sonra açılır; böylece yayın sesli başlayabilir ve tıklama oynatıcıyı durdurmaz.
+// Kick'in ses ayarı yoktur: yalnızca açık ya da kapalı, değişince oynatıcı yeniden açılır.
+// ---------------------------------------------------------------------------------------
+
+let twitch = null;
+let channelOpened = false;
+let playingSince = 0;
+let lastPlayAt = 0;
+let kickMuted = null;
+let kickTimer = 0;
+
+function channelMuted() { return !unlocked || volume <= 0; }
+
+function startChannel() {
+	if (channelOpened) return;
+	channelOpened = true;
+	state = '3';
+	if (kickName) { openKick(); return; }
+
+	const tag = document.createElement('script');
+	tag.src = 'https://player.twitch.tv/js/embed/v1.js';
+	tag.onload = openTwitch;
+	tag.onerror = function () { state = 'err5'; };
+	document.head.appendChild(tag);
+}
+
+function channelPlaying() {
+	playingSince = playingSince || Date.now();
+	state = '1';
+}
+
+function openTwitch() {
+	twitch = new Twitch.Player('player', {
+		channel: twitchName, width: '100%', height: '100%', parent: [location.hostname], autoplay: true, muted: channelMuted()
+	});
+	twitch.addEventListener(Twitch.Player.READY, applyTwitchVolume);
+	twitch.addEventListener(Twitch.Player.PLAYING, function () { channelPlaying(); applyTwitchVolume(); });
+	twitch.addEventListener(Twitch.Player.PAUSE, function () { if (state !== '0') state = '2'; });
+	twitch.addEventListener(Twitch.Player.ENDED, function () { state = '0'; });
+	twitch.addEventListener(Twitch.Player.OFFLINE, function () { state = '0'; });
+	twitch.addEventListener(Twitch.Player.ONLINE, function () { if (state === '0') state = '3'; twitch.play(); });
+	twitch.addEventListener(Twitch.Player.PLAYBACK_BLOCKED, function () { twitch.setMuted(true); twitch.play(); });
+}
+
+function applyTwitchVolume() {
+	if (!twitch) return;
+	twitch.setVolume(volume / 100);
+	twitch.setMuted(channelMuted());
+}
+
+function openKick() {
+	kickMuted = channelMuted();
+	const frame = document.createElement('iframe');
+	frame.allow = 'autoplay; fullscreen';
+	frame.src = 'https://player.kick.com/' + kickName + '?autoplay=true&muted=' + kickMuted;
+	// Kick'in oynatıcısı durumunu bildirmez; açıldıysa oynuyor sayılır
+	frame.onload = channelPlaying;
+	document.getElementById('player').replaceChildren(frame);
+}
+
+function applyChannelHash() {
+	const h = readHash();
+	if (h.vol !== null) volume = clampVol(h.vol);
+	if (!channelOpened) return;
+	applyTwitchVolume();
+	if (kickName && channelMuted() !== kickMuted) {
+		clearTimeout(kickTimer);
+		kickTimer = setTimeout(function () { if (channelMuted() !== kickMuted) openKick(); }, 400);
+	}
+	if (h.s !== null && h.s !== lastSeq) {
+		lastSeq = h.s;
+		if (twitch) twitch.play();
+	}
+}
+
+// Yayın durduysa (ör. bağlantı koptu) sürdür
+function keepChannel() {
+	if (!twitch || state !== '2' || Date.now() - lastPlayAt < 5000) return;
+	lastPlayAt = Date.now();
+	twitch.play();
+}
+
+function prepareChannel() {
+	const h = readHash();
+	lastSeq = h.s;
+	if (h.vol !== null) volume = clampVol(h.vol);
+	state = 'ready';
+	document.addEventListener('mousedown', function () {
+		unlocked = true;
+		if (channelOpened) applyChannelHash(); else startChannel();
+	}, true);
+	// Tıklama gelmezse sessiz başlar
+	setTimeout(startChannel, 6000);
+}
+
+// ---------------------------------------------------------------------------------------
 // YouTube
 // ---------------------------------------------------------------------------------------
 
@@ -183,6 +291,8 @@ function applyCaptions() {
 			player.loadModule('captions');
 			player.setOption('captions', 'track', { languageCode: ccLang });
 		} else {
+			// Modülü kaldırmak yetmiyor: ses kapalıyken YouTube altyazıyı kendisi açıyor
+			player.setOption('captions', 'track', {});
 			player.unloadModule('captions');
 		}
 		ccApplied = ccLang;
@@ -265,6 +375,8 @@ window.onYouTubeIframeAPIReady = function () {
 
 if (fileUrl) {
 	startFile();
+} else if (isChannel) {
+	prepareChannel();
 } else {
 	const tag = document.createElement('script');
 	tag.src = 'https://www.youtube.com/iframe_api';
